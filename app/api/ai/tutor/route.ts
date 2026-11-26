@@ -20,7 +20,7 @@ export async function POST(req: Request) {
           )}\nCorrect Answer: ${correctAnswer}\nStudent Selected: ${studentAnswer}\n\nProvide:\n1. The core rule or concept being tested.\n2. Clear step-by-step reasoning leading to the right answer.\n3. Why the other options are incorrect (and a gentle correction if the student picked the wrong option).`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.8-flash',
       contents: prompt,
     });
 

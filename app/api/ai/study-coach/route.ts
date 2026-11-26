@@ -19,7 +19,7 @@ export async function POST(req: Request) {
 Create a concise, actionable 7-day study and revision timetable tailored to this performance, including daily 45-minute focus blocks, exam speed tips, and active recall checkpoints.`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.8-flash',
       contents: prompt,
     });
 
