@@ -10,18 +10,60 @@ function getSupabase() {
   );
 }
 
+function cleanTutorText(raw: string): string {
+  return raw
+    .replace(/\$\$/g, '')
+    .replace(/\$([^$\n]+)\$/g, '$1')
+    .replace(/\\times/g, '×')
+    .replace(/\\div/g, '÷')
+    .replace(/\\pm/g, '±')
+    .replace(/\\sqrt\{([^}]+)\}/g, '√($1)')
+    .replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, '($1 / $2)')
+    .replace(/\\mathbf\{([^}]+)\}/g, '$1')
+    .replace(/\\text\{([^}]+)\}/g, '$1')
+    .replace(/\\quad/g, ' ')
+    .replace(/^#{1,4}\s*/gm, '')
+    .replace(/^---$/gm, '')
+    .replace(/\*\*/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function isOptionCorrect(optionFullText: string, optionIndex: number, correctAnswerRaw: string): boolean {
+  if (!correctAnswerRaw) return false;
+  const cleanCorrect = correctAnswerRaw.trim().toLowerCase();
+  const cleanOpt = optionFullText.trim().toLowerCase();
+  const letter = ['a', 'b', 'c', 'd', 'e'][optionIndex] || '';
+  const optTextWithoutPrefix = cleanOpt.replace(/^[a-e][\.\)\:\-]\s*/i, '').trim();
+  const correctWithoutPrefix = cleanCorrect.replace(/^(option\s*)?[a-e][\.\)\:\-]\s*/i, '').trim();
+
+  return (
+    cleanCorrect === letter ||
+    cleanCorrect === `option ${letter}` ||
+    cleanCorrect.startsWith(`${letter}.`) ||
+    cleanCorrect.startsWith(`${letter})`) ||
+    cleanCorrect === cleanOpt ||
+    (optTextWithoutPrefix.length > 0 && optTextWithoutPrefix === correctWithoutPrefix)
+  );
+}
+
 export default function SSPStudentPortal() {
+  const [logoFailed, setLogoFailed] = useState(false);
   const [subjects, setSubjects] = useState<any[]>([]);
   const [selectedSubjectId, setSelectedSubjectId] = useState<string>('');
   const [questions, setQuestions] = useState<any[]>([]);
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [submitted, setSubmitted] = useState(false);
-  const [quizStartTime, setQuizStartTime] = useState<number>(0);
+  const [selectedOptionIdx, setSelectedOptionIdx] = useState<Record<string, number>>({});
+  const [revealedQuestions, setRevealedQuestions] = useState<Record<string, boolean>>({});
   const [aiExplanations, setAiExplanations] = useState<Record<string, string>>({});
   const [loadingAiId, setLoadingAiId] = useState<string | null>(null);
+  const [quizStartTime, setQuizStartTime] = useState<number>(0);
 
-  // Homework Helper State
+  // Homework Helper + Response Mode + Screenshot Upload State
   const [homeworkText, setHomeworkText] = useState('');
+  const [homeworkResponseStyle, setHomeworkResponseStyle] = useState<'detailed' | 'summary'>('detailed');
+  const [homeworkImagePreview, setHomeworkImagePreview] = useState<string | null>(null);
+  const [homeworkImageBase64, setHomeworkImageBase64] = useState<string | null>(null);
+  const [homeworkImageMime, setHomeworkImageMime] = useState<string>('image/jpeg');
   const [homeworkAnswer, setHomeworkAnswer] = useState('');
   const [loadingHomework, setLoadingHomework] = useState(false);
 
@@ -53,9 +95,10 @@ export default function SSPStudentPortal() {
   }
 
   async function loadQuestions(subjectId: string) {
-    setSubmitted(false);
-    setAnswers({});
+    setSelectedOptionIdx({});
+    setRevealedQuestions({});
     setAiExplanations({});
+    setStudyPlan('');
     setQuizStartTime(Date.now());
     const supabase = getSupabase();
     const { data } = await supabase
@@ -66,38 +109,76 @@ export default function SSPStudentPortal() {
     setQuestions(data || []);
   }
 
-  async function handleExplainStepByStep(q: any) {
+  function getOptionsArray(q: any): string[] {
+    if (Array.isArray(q.options)) return q.options.map(String);
+    if (typeof q.options === 'object' && q.options !== null) {
+      return Object.entries(q.options).map(([k, v]) => `${k}. ${v}`);
+    }
+    return [];
+  }
+
+  async function handleRevealAndExplain(q: any) {
+    setRevealedQuestions((prev) => ({ ...prev, [q.id]: true }));
+    if (aiExplanations[q.id]) return;
+
     setLoadingAiId(q.id);
+    const optionsList = getOptionsArray(q);
+    const chosenIdx = selectedOptionIdx[q.id];
+    const studentPickedText =
+      chosenIdx !== undefined && optionsList[chosenIdx]
+        ? optionsList[chosenIdx]
+        : 'Not selected yet (student clicked Reveal Answer directly to learn)';
+
     try {
       const res = await fetch('/api/ai/tutor', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           questionText: q.question_text,
-          options: q.options,
+          options: optionsList,
           correctAnswer: q.correct_answer,
-          studentAnswer: answers[q.id] || 'Not answered yet',
+          studentAnswer: studentPickedText,
           topic: q.topic || 'General',
         }),
       });
       const data = await res.json();
       setAiExplanations((prev) => ({
         ...prev,
-        [q.id]: data.explanation || data.error || 'Could not generate breakdown.',
+        [q.id]: data.explanation
+          ? cleanTutorText(data.explanation)
+          : `Error: ${data.error || 'Could not generate AI explanation.'}`,
       }));
     } catch {
       setAiExplanations((prev) => ({
         ...prev,
-        [q.id]: 'Network error contacting AI Tutor.',
+        [q.id]: 'Network error contacting AI Tutor. Please check your connection and try again.',
       }));
     } finally {
       setLoadingAiId(null);
     }
   }
 
+  function handleHomeworkImageChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setHomeworkImageMime(file.type || 'image/jpeg');
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const dataUrl = reader.result as string;
+      setHomeworkImagePreview(dataUrl);
+      setHomeworkImageBase64(dataUrl.split(',')[1]);
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function clearHomeworkImage() {
+    setHomeworkImagePreview(null);
+    setHomeworkImageBase64(null);
+  }
+
   async function handleHomeworkSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!homeworkText.trim()) return;
+    if (!homeworkText.trim() && !homeworkImageBase64) return;
     setLoadingHomework(true);
     setHomeworkAnswer('');
     try {
@@ -106,13 +187,20 @@ export default function SSPStudentPortal() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           questionText: homeworkText,
+          responseStyle: homeworkResponseStyle,
+          imageBase64: homeworkImageBase64,
+          imageMimeType: homeworkImageMime,
           mode: 'homework',
         }),
       });
       const data = await res.json();
-      setHomeworkAnswer(data.explanation || data.error || 'No response generated.');
+      setHomeworkAnswer(
+        data.explanation
+          ? cleanTutorText(data.explanation)
+          : `Error: ${data.error || 'No response generated.'}`
+      );
     } catch {
-      setHomeworkAnswer('Error reaching AI Tutor.');
+      setHomeworkAnswer('Network error reaching AI Homework Tutor.');
     } finally {
       setLoadingHomework(false);
     }
@@ -122,146 +210,262 @@ export default function SSPStudentPortal() {
     setLoadingPlan(true);
     try {
       const currentSubject = subjects.find((s) => s.id === selectedSubjectId);
-      const score = questions.filter((q) => answers[q.id] === q.correct_answer).length;
+      const correctCount = questions.filter((q) => {
+        const opts = getOptionsArray(q);
+        const idx = selectedOptionIdx[q.id];
+        return idx !== undefined && opts[idx] && isOptionCorrect(opts[idx], idx, q.correct_answer);
+      }).length;
+
       const res = await fetch('/api/ai/study-coach', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           subjectName: currentSubject ? `${currentSubject.name} (${currentSubject.class_level})` : 'WAEC/JAMB Prep',
           totalQuestions: questions.length,
-          correctCount: score,
+          correctCount,
           timeTakenSeconds: Math.round((Date.now() - quizStartTime) / 1000),
         }),
       });
       const data = await res.json();
-      setStudyPlan(data.plan || data.error || 'Unable to generate study plan.');
+      setStudyPlan(
+        data.plan ? cleanTutorText(data.plan) : `Error: ${data.error || 'Unable to generate study plan.'}`
+      );
     } catch {
-      setStudyPlan('Error generating study plan.');
+      setStudyPlan('Network error generating study plan.');
     } finally {
       setLoadingPlan(false);
     }
   }
 
-  const scoreCount = questions.filter((q) => answers[q.id] === q.correct_answer).length;
+  const currentSubjectObj = subjects.find((s) => s.id === selectedSubjectId);
+  const attemptedCount = Object.keys(selectedOptionIdx).length;
+  const correctCount = questions.filter((q) => {
+    const opts = getOptionsArray(q);
+    const idx = selectedOptionIdx[q.id];
+    return idx !== undefined && opts[idx] && isOptionCorrect(opts[idx], idx, q.correct_answer);
+  }).length;
 
   return (
-    <main className="min-h-screen bg-slate-50 text-slate-900 p-6 md:p-10">
-      <div className="max-w-4xl mx-auto space-y-8">
-        <header className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 border-b border-slate-200 pb-6">
-          <div>
-            <h1 className="text-3xl font-bold text-indigo-700">Student Support Platform (SSP)</h1>
-            <p className="text-slate-600 mt-1">WAEC • NECO • JAMB Step-by-Step AI Exam &amp; Homework Tutor</p>
-          </div>
-          <a
-            href="/admin"
-            className="inline-block px-4 py-2 text-sm font-medium bg-slate-800 text-white rounded-lg hover:bg-slate-700"
-          >
-            Admin Curriculum Portal →
-          </a>
-        </header>
-
-        {/* Subject Selector */}
-        <section className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
-          <label className="block text-sm font-semibold text-slate-700 mb-2">
-            Select Subject &amp; Class Level
-          </label>
-          <select
-            value={selectedSubjectId}
-            onChange={(e) => setSelectedSubjectId(e.target.value)}
-            className="w-full p-3 border border-slate-300 rounded-lg bg-white text-slate-900"
-          >
-            {subjects.length === 0 && <option value="">Loading subjects from Supabase...</option>}
-            {subjects.map((sub) => (
-              <option key={sub.id} value={sub.id}>
-                {sub.name} — {sub.class_level}
-              </option>
-            ))}
-          </select>
-        </section>
-
-        {/* Practice Questions Section */}
-        <section className="space-y-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xl font-bold text-slate-800">Practice Assessment</h2>
-            {submitted && (
-              <span className="px-4 py-1.5 rounded-full bg-indigo-100 text-indigo-800 font-semibold text-sm">
-                Score: {scoreCount} / {questions.length}
-              </span>
+    <div className="min-h-screen bg-gradient-to-br from-indigo-50 via-slate-50 to-emerald-50 text-slate-900">
+      {/* Top Hero Navigation Bar with Custom Brand Logo */}
+      <header className="bg-gradient-to-r from-indigo-900 via-indigo-800 to-blue-900 text-white shadow-lg">
+        <div className="max-w-5xl mx-auto px-5 py-6 flex flex-col sm:flex-row sm:items-center gap-4">
+          {/* Logo Container */}
+          <div className="w-16 h-16 md:w-20 md:h-20 rounded-2xl bg-white p-1.5 shadow-md flex items-center justify-center shrink-0 overflow-hidden">
+            {!logoFailed ? (
+              <img
+                src="/logo.png"
+                alt="Student Support Platform Logo"
+                onError={() => setLogoFailed(true)}
+                className="w-full h-full object-contain"
+              />
+            ) : (
+              <span className="text-3xl">🎓</span>
             )}
           </div>
 
+          <div className="space-y-1">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 text-indigo-100 text-xs font-semibold tracking-wide uppercase">
+              <span>Smart Study Companion</span>
+              <span>•</span>
+              <span>JSS1 – SSS3 • WAEC • NECO • JAMB</span>
+            </div>
+            <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight">
+              Student Support Platform (SSP)
+            </h1>
+            <p className="text-indigo-200 text-sm">
+              Learn by understanding—attempt questions, reveal answers with AI explanations, or snap any homework problem.
+            </p>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-5xl mx-auto px-5 py-8 space-y-8">
+        {/* Subject & Class Selector Card */}
+        <section className="bg-white/95 backdrop-blur p-6 rounded-2xl shadow-sm border border-indigo-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex-1">
+            <label className="block text-xs font-bold uppercase tracking-wider text-indigo-700 mb-2">
+              Choose Subject &amp; Class Level
+            </label>
+            <select
+              value={selectedSubjectId}
+              onChange={(e) => setSelectedSubjectId(e.target.value)}
+              className="w-full p-3.5 rounded-xl border-2 border-indigo-100 bg-slate-50 font-semibold text-slate-800 focus:border-indigo-500 focus:bg-white outline-none transition"
+            >
+              {subjects.length === 0 && <option value="">Loading subjects from Supabase...</option>}
+              {subjects.map((sub) => (
+                <option key={sub.id} value={sub.id}>
+                  {sub.name} — {sub.class_level}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {questions.length > 0 && (
+            <div className="flex items-center gap-3 bg-indigo-50 px-4 py-3 rounded-xl border border-indigo-100">
+              <div>
+                <p className="text-xs font-semibold text-indigo-600 uppercase">Learning Progress</p>
+                <p className="text-lg font-extrabold text-indigo-950">
+                  {attemptedCount} / {questions.length} Attempted
+                  {attemptedCount > 0 && (
+                    <span className="ml-2 text-sm font-bold text-emerald-700">
+                      ({correctCount} Got Right)
+                    </span>
+                  )}
+                </p>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Guided Practice & Learning Section */}
+        <section className="space-y-5">
+          <div>
+            <h2 className="text-xl font-extrabold text-slate-900">
+              {currentSubjectObj
+                ? `${currentSubjectObj.name} (${currentSubjectObj.class_level}) Guided Practice`
+                : 'Guided Practice'}
+            </h2>
+            <p className="text-sm text-slate-600">
+              Pick an option to check yourself, or click{' '}
+              <span className="font-semibold text-indigo-700">Reveal Answer &amp; Explain Why</span> anytime to learn.
+            </p>
+          </div>
+
           {questions.length === 0 ? (
-            <div className="bg-white p-6 rounded-xl border border-slate-200 text-slate-500">
-              No questions found for this subject yet. Add questions via the Admin Curriculum Portal.
+            <div className="bg-white p-8 rounded-2xl border border-slate-200 text-center space-y-2">
+              <p className="font-semibold text-slate-700">No practice questions added for this subject yet.</p>
+              <p className="text-sm text-slate-500">
+                Questions added by the curriculum administrator will appear here automatically.
+              </p>
             </div>
           ) : (
             questions.map((q, idx) => {
-              const optionsList = Array.isArray(q.options)
-                ? q.options
-                : typeof q.options === 'object' && q.options !== null
-                ? Object.entries(q.options).map(([k, v]) => `${k}. ${v}`)
-                : [];
+              const optionsList = getOptionsArray(q);
+              const chosenIdx = selectedOptionIdx[q.id];
+              const hasAttempted = chosenIdx !== undefined;
+              const isRevealed = !!revealedQuestions[q.id];
+              const studentGotItRight =
+                hasAttempted && optionsList[chosenIdx]
+                  ? isOptionCorrect(optionsList[chosenIdx], chosenIdx, q.correct_answer)
+                  : false;
 
               return (
-                <div key={q.id} className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 space-y-4">
-                  <div className="flex justify-between items-start gap-2">
-                    <p className="font-semibold text-slate-900">
-                      {idx + 1}. {q.question_text}
-                    </p>
+                <div
+                  key={q.id}
+                  className="bg-white p-6 md:p-7 rounded-2xl shadow-sm border border-slate-200/90 hover:border-indigo-200 transition space-y-5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <span className="w-8 h-8 rounded-xl bg-indigo-600 text-white font-bold text-sm flex items-center justify-center shrink-0 mt-0.5">
+                        {idx + 1}
+                      </span>
+                      <p className="font-semibold text-base md:text-lg text-slate-900 leading-snug">
+                        {q.question_text}
+                      </p>
+                    </div>
                     {q.topic && (
-                      <span className="text-xs px-2.5 py-1 bg-slate-100 text-slate-600 rounded-md shrink-0">
+                      <span className="text-xs font-semibold px-3 py-1 bg-indigo-50 text-indigo-700 border border-indigo-100 rounded-full shrink-0">
                         {q.topic}
                       </span>
                     )}
                   </div>
 
-                  <div className="space-y-2">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {optionsList.map((opt: string, oIdx: number) => {
-                      const optValue = opt.split('.')[0].trim();
-                      const isSelected = answers[q.id] === optValue || answers[q.id] === opt;
+                      const isThisSelected = chosenIdx === oIdx;
+                      const isThisRightOption = isOptionCorrect(opt, oIdx, q.correct_answer);
+                      const showAsCorrect = (hasAttempted || isRevealed) && isThisRightOption;
+                      const showAsWrong = isThisSelected && !isThisRightOption;
+
+                      let cardStyle =
+                        'border-slate-200 bg-slate-50/60 hover:bg-indigo-50/50 hover:border-indigo-300 text-slate-800';
+                      if (showAsCorrect) {
+                        cardStyle = 'border-emerald-500 bg-emerald-50 text-emerald-950 ring-2 ring-emerald-500/20';
+                      } else if (showAsWrong) {
+                        cardStyle = 'border-rose-400 bg-rose-50 text-rose-950';
+                      } else if (isThisSelected) {
+                        cardStyle = 'border-indigo-600 bg-indigo-50 text-indigo-950';
+                      }
+
                       return (
-                        <label
+                        <button
                           key={oIdx}
-                          className={`flex items-center gap-3 p-3 rounded-lg border cursor-pointer ${
-                            isSelected ? 'border-indigo-600 bg-indigo-50' : 'border-slate-200 hover:bg-slate-50'
-                          }`}
+                          type="button"
+                          onClick={() =>
+                            setSelectedOptionIdx((prev) => ({
+                              ...prev,
+                              [q.id]: oIdx,
+                            }))
+                          }
+                          className={`text-left p-3.5 rounded-xl border-2 font-medium text-sm md:text-base flex items-center justify-between gap-2 transition cursor-pointer ${cardStyle}`}
                         >
-                          <input
-                            type="radio"
-                            name={`q-${q.id}`}
-                            checked={isSelected}
-                            onChange={() => setAnswers((prev) => ({ ...prev, [q.id]: optValue }))}
-                          />
                           <span>{opt}</span>
-                        </label>
+                          {showAsCorrect && (
+                            <span className="text-xs font-bold px-2 py-0.5 rounded-md bg-emerald-600 text-white shrink-0">
+                              ✓ Correct
+                            </span>
+                          )}
+                          {showAsWrong && (
+                            <span className="text-xs font-bold px-2 py-0.5 rounded-md bg-rose-600 text-white shrink-0">
+                              ✗ Your Pick
+                            </span>
+                          )}
+                        </button>
                       );
                     })}
                   </div>
 
-                  {submitted && (
-                    <div className="text-sm font-medium">
-                      {answers[q.id] === q.correct_answer ? (
-                        <p className="text-emerald-700">✓ Correct! ({q.correct_answer})</p>
+                  {(hasAttempted || isRevealed) && (
+                    <div
+                      className={`p-3.5 rounded-xl text-sm font-medium ${
+                        studentGotItRight
+                          ? 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+                          : 'bg-amber-50 border border-amber-200 text-amber-950'
+                      }`}
+                    >
+                      {studentGotItRight ? (
+                        <span>
+                          🎉 <strong>Spot on!</strong> You got it right ({q.correct_answer}). Click the button below to see the full breakdown and exam tip.
+                        </span>
+                      ) : hasAttempted ? (
+                        <span>
+                          💡 <strong>Good try!</strong> The right answer is highlighted in green (<strong>{q.correct_answer}</strong>). Click <strong>Explain Why</strong> below to master the rule.
+                        </span>
                       ) : (
-                        <p className="text-rose-700">✗ Correct Answer: {q.correct_answer}</p>
+                        <span>
+                          📖 <strong>Answer Revealed:</strong> The right answer is <strong>{q.correct_answer}</strong>. Read the AI Tutor breakdown below to understand why.
+                        </span>
                       )}
                     </div>
                   )}
 
-                  <div className="pt-2">
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
                     <button
                       type="button"
-                      onClick={() => handleExplainStepByStep(q)}
+                      onClick={() => handleRevealAndExplain(q)}
                       disabled={loadingAiId === q.id}
-                      className="px-4 py-2 text-sm font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50"
+                      className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold bg-indigo-600 text-white rounded-xl shadow-sm hover:bg-indigo-700 disabled:opacity-60 transition cursor-pointer"
                     >
-                      {loadingAiId === q.id ? 'Generating Step-by-Step...' : 'Break Down Step-by-Step with AI'}
+                      <span>✨</span>
+                      <span>
+                        {loadingAiId === q.id
+                          ? 'AI Tutor is Explaining Why...'
+                          : isRevealed || hasAttempted
+                          ? 'Explain Why This Is the Answer'
+                          : 'Reveal Answer & Explain Why'}
+                      </span>
                     </button>
                   </div>
 
                   {aiExplanations[q.id] && (
-                    <div className="p-4 bg-indigo-50/70 border border-indigo-200 rounded-lg text-sm whitespace-pre-wrap text-slate-800">
-                      {aiExplanations[q.id]}
+                    <div className="p-5 bg-gradient-to-br from-indigo-50 to-blue-50/70 border border-indigo-200 rounded-xl space-y-2">
+                      <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-indigo-700">
+                        <span>🧠 AI Tutor Step-by-Step Breakdown</span>
+                      </div>
+                      <div className="text-sm md:text-base whitespace-pre-wrap leading-relaxed text-slate-800">
+                        {aiExplanations[q.id]}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -270,59 +474,138 @@ export default function SSPStudentPortal() {
           )}
 
           {questions.length > 0 && (
-            <div className="flex flex-wrap gap-3">
-              <button
-                type="button"
-                onClick={() => setSubmitted(true)}
-                className="px-6 py-3 bg-emerald-600 text-white font-semibold rounded-lg hover:bg-emerald-700"
-              >
-                Submit Practice Answers
-              </button>
+            <div className="bg-white p-5 rounded-2xl border border-amber-200/80 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h3 className="font-bold text-slate-900">Need a Personal Study Timetable?</h3>
+                <p className="text-xs md:text-sm text-slate-600">
+                  Generate a custom 7-day revision plan tailored to your practice progress in this subject.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={handleGenerateStudyPlan}
                 disabled={loadingPlan}
-                className="px-6 py-3 bg-amber-600 text-white font-semibold rounded-lg hover:bg-amber-700 disabled:opacity-50"
+                className="px-5 py-3 bg-amber-500 text-slate-950 font-bold text-sm rounded-xl shadow-sm hover:bg-amber-400 disabled:opacity-60 transition shrink-0 cursor-pointer"
               >
-                {loadingPlan ? 'Building Study Plan...' : 'Generate AI Study Coach Timetable'}
+                {loadingPlan ? 'Building Your 7-Day Plan...' : '📅 Generate AI Study Coach Plan'}
               </button>
             </div>
           )}
 
           {studyPlan && (
-            <div className="bg-amber-50 border border-amber-200 p-6 rounded-xl whitespace-pre-wrap text-sm text-slate-900">
-              <h3 className="font-bold text-amber-900 mb-2">Your Personalized AI Study Coach Plan</h3>
+            <div className="bg-amber-50 border border-amber-200 p-6 rounded-2xl whitespace-pre-wrap leading-relaxed text-sm md:text-base text-slate-900 shadow-sm">
+              <h3 className="font-extrabold text-amber-950 text-base mb-2">
+                📅 Your Personalized 7-Day AI Study Coach Plan
+              </h3>
               {studyPlan}
             </div>
           )}
         </section>
 
-        {/* Direct Homework Solver */}
-        <section className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 space-y-4">
-          <h2 className="text-xl font-bold text-slate-800">Ask the AI Homework Tutor</h2>
-          <form onSubmit={handleHomeworkSubmit} className="space-y-3">
+        {/* Ask the AI Homework Tutor (Response Style Dropdown + Text + Screenshot Upload) */}
+        <section className="bg-white p-6 md:p-8 rounded-2xl shadow-md border border-indigo-100 space-y-5">
+          <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+            <div className="space-y-1">
+              <span className="inline-block text-xs font-bold uppercase tracking-wider px-3 py-1 rounded-full bg-emerald-100 text-emerald-800">
+                📸 Snap or Type Any Question
+              </span>
+              <h2 className="text-xl md:text-2xl font-extrabold text-slate-900">
+                Ask the AI Homework Tutor
+              </h2>
+              <p className="text-sm text-slate-600">
+                Upload a screenshot/photo of a math or science question—or type it below—and choose how you want the answer delivered.
+              </p>
+            </div>
+
+            {/* Response Mode Dropdown (Detailed vs Summary) */}
+            <div className="w-full md:w-72 shrink-0">
+              <label className="block text-xs font-bold uppercase tracking-wider text-indigo-700 mb-1.5">
+                Answer Format
+              </label>
+              <select
+                value={homeworkResponseStyle}
+                onChange={(e) => setHomeworkResponseStyle(e.target.value as 'detailed' | 'summary')}
+                className="w-full p-3 rounded-xl border-2 border-indigo-100 bg-indigo-50/50 font-semibold text-sm text-slate-800 focus:border-indigo-500 focus:bg-white outline-none transition"
+              >
+                <option value="detailed">1. Detailed response (Step-by-step)</option>
+                <option value="summary">2. Summary response</option>
+              </select>
+            </div>
+          </div>
+
+          <form onSubmit={handleHomeworkSubmit} className="space-y-4">
+            <div className="border-2 border-dashed border-indigo-200 rounded-xl p-4 bg-indigo-50/40 hover:bg-indigo-50/70 transition">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-sm text-slate-700">
+                  <p className="font-semibold text-indigo-950">Upload a Screenshot or Photo of Your Question</p>
+                  <p className="text-xs text-slate-500">
+                    Supports PNG, JPG, or phone camera photos (Mathematics, Physics, Chemistry, English, etc.)
+                  </p>
+                </div>
+                <label className="inline-flex items-center justify-center px-4 py-2.5 bg-white border border-indigo-300 text-indigo-700 font-semibold text-sm rounded-xl shadow-xs hover:bg-indigo-50 cursor-pointer shrink-0">
+                  <span>📷 Choose Image / Screenshot</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleHomeworkImageChange}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              {homeworkImagePreview && (
+                <div className="mt-4 relative inline-block">
+                  <img
+                    src={homeworkImagePreview}
+                    alt="Uploaded homework question"
+                    className="max-h-56 rounded-xl border border-slate-300 shadow-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={clearHomeworkImage}
+                    className="mt-2 block text-xs font-semibold text-rose-600 hover:underline"
+                  >
+                    ✕ Remove uploaded image
+                  </button>
+                </div>
+              )}
+            </div>
+
             <textarea
               rows={3}
               value={homeworkText}
               onChange={(e) => setHomeworkText(e.target.value)}
-              placeholder="Paste any WAEC, NECO, JAMB, or school homework question here for a step-by-step walkthrough..."
-              className="w-full p-3 border border-slate-300 rounded-lg"
+              placeholder="Type your question here (or add a note like 'Solve question 4 in the screenshot' if you uploaded an image)..."
+              className="w-full p-4 rounded-xl border-2 border-slate-200 focus:border-indigo-500 outline-none text-sm md:text-base"
             />
+
             <button
               type="submit"
-              disabled={loadingHomework}
-              className="px-5 py-2.5 bg-indigo-600 text-white font-medium rounded-lg hover:bg-indigo-700 disabled:opacity-50"
+              disabled={loadingHomework || (!homeworkText.trim() && !homeworkImageBase64)}
+              className="w-full sm:w-auto px-6 py-3.5 bg-gradient-to-r from-indigo-600 to-blue-600 text-white font-bold text-sm md:text-base rounded-xl shadow hover:from-indigo-700 hover:to-blue-700 disabled:opacity-50 transition cursor-pointer"
             >
-              {loadingHomework ? 'Solving Step-by-Step...' : 'Solve Homework Step-by-Step'}
+              {loadingHomework
+                ? homeworkResponseStyle === 'summary'
+                  ? 'Preparing Quick Summary...'
+                  : 'Analyzing & Solving Step-by-Step...'
+                : homeworkResponseStyle === 'summary'
+                ? '⚡ Get Summary Response'
+                : '🚀 Solve Step-by-Step'}
             </button>
           </form>
+
           {homeworkAnswer && (
-            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg text-sm whitespace-pre-wrap">
-              {homeworkAnswer}
+            <div className="p-5 md:p-6 bg-slate-50 border-2 border-indigo-100 rounded-2xl space-y-2">
+              <p className="text-xs font-bold uppercase tracking-wider text-indigo-700">
+                {homeworkResponseStyle === 'summary' ? '⚡ Quick Summary Solution' : '✅ Detailed Step-by-Step Solution'}
+              </p>
+              <div className="text-sm md:text-base whitespace-pre-wrap leading-relaxed text-slate-800">
+                {homeworkAnswer}
+              </div>
             </div>
           )}
         </section>
-      </div>
-    </main>
+      </main>
+    </div>
   );
 }
