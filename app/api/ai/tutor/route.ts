@@ -1,31 +1,37 @@
 import { NextResponse } from 'next/server';
 import { GoogleGenAI } from '@google/genai';
 
-async function generateWithRetry(ai: GoogleGenAI, contents: any[], retries = 2) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
+async function generateWithFallback(ai: GoogleGenAI, contents: any[]) {
+  const models = ['gemini-3.8-flash', 'gemini-3.8-flash-lite', 'gemini-2.5-flash'];
+  let lastError: any = null;
+
+  for (const model of models) {
     try {
-      return await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents,
-      });
+      return await ai.models.generateContent({ model, contents });
     } catch (err: any) {
+      lastError = err;
       const msg = String(err?.message || '');
-      const isTransient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand');
-      if (isTransient && attempt < retries) {
-        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      const isRetryable =
+        msg.includes('503') ||
+        msg.includes('UNAVAILABLE') ||
+        msg.includes('high demand') ||
+        msg.includes('404') ||
+        msg.includes('NOT_FOUND') ||
+        msg.includes('429');
+      if (isRetryable) {
         continue;
       }
       throw err;
     }
   }
-  throw new Error('AI Tutor is temporarily busy. Please click the button again in a few seconds.');
+  throw lastError || new Error('All AI models are temporarily busy. Please try again in a moment.');
 }
 
 export async function POST(req: Request) {
   try {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
-      return NextResponse.json({ error: 'GEMINI_API_KEY is not configured.' }, { status: 500 });
+      return NextResponse.json({ error: 'GEMINI_API_KEY is missing in Vercel.' }, { status: 500 });
     }
 
     const ai = new GoogleGenAI({ apiKey });
@@ -55,48 +61,26 @@ FORMATTING RULES (CRITICAL):
         ? 'A student uploaded an image/screenshot of their homework or exam question. Read the question carefully from the image (and any extra note typed below).'
         : 'A student typed a homework question below.';
 
-      if (responseStyle === 'summary') {
-        prompt = `You are a supportive WAEC, NECO, and JAMB personal tutor for Nigerian secondary school students.
-${formattingRules}
-
-${sourceContext}
-Student's typed question/note: ${questionText || 'Please solve the question shown in the uploaded image.'}
-
-Give a concise Summary Response (maximum 5-7 lines total):
-1. Final Answer (clearly stated upfront)
-2. Core Rule / Formula Used (1-2 sentences)
-3. Key Steps at a Glance (2-3 short bullet lines)`;
-      } else {
-        prompt = `You are a supportive, encouraging WAEC, NECO, and JAMB personal tutor for Nigerian secondary school students.
-${formattingRules}
-
-${sourceContext}
-Student's typed question/note: ${questionText || 'Please solve the question shown in the uploaded image.'}
-
-Provide a Detailed Step-by-Step Response:
-1. Question Summary & Key Concept/Formula
-2. Step-by-Step Working (break every calculation or grammar rule down clearly)
-3. Final Answer clearly highlighted
-4. Quick WAEC/JAMB Exam Tip to avoid common mistakes`;
-      }
+      prompt =
+        responseStyle === 'summary'
+          ? `You are a supportive WAEC, NECO, and JAMB tutor for Nigerian secondary school students.\n${formattingRules}\n\n${sourceContext}\nStudent note: ${
+              questionText || 'Solve the question shown in the uploaded image.'
+            }\n\nGive a concise Summary Response (5–7 lines max):\n1. Final Answer\n2. Core Rule / Formula\n3. Key Steps at a Glance`
+          : `You are a supportive WAEC, NECO, and JAMB tutor for Nigerian secondary school students.\n${formattingRules}\n\n${sourceContext}\nStudent note: ${
+              questionText || 'Solve the question shown in the uploaded image.'
+            }\n\nProvide a Detailed Step-by-Step Response:\n1. Question Summary & Key Concept/Formula\n2. Step-by-Step Working\n3. Final Answer clearly highlighted\n4. Quick WAEC/JAMB Exam Tip`;
     } else {
       const answerHint = correctAnswer
         ? `Official Answer Key: ${correctAnswer}`
-        : 'Determine the right option carefully from the choices A-D above and state it clearly first.';
+        : 'Determine the right option carefully from choices A-D above and state it clearly first.';
 
-      prompt = `You are a supportive WAEC, NECO, and JAMB learning coach. A student clicked "Reveal Answer & Explain Why" to learn from this practice question.
-${formattingRules}
-
-Topic: ${topic || 'General'}
-Question: ${questionText}
-Options: ${JSON.stringify(options)}
-${answerHint}
-Student's Selected Option: ${studentAnswer || 'Did not pick an option yet (learning directly)'}
-
-Provide a clear, encouraging breakdown:
-1. Right Answer & Why It Is Correct (state the exact option letter and text, then explain the rule or working step-by-step).
-2. Why the Other Options Are Incorrect (briefly show why each distractor fails so the student learns to spot exam traps).
-3. Memory Hook / Exam Tip for WAEC, NECO, or JAMB.`;
+      prompt = `You are a supportive WAEC, NECO, and JAMB learning coach.\n${formattingRules}\n\nTopic: ${
+        topic || 'General'
+      }\nQuestion: ${questionText}\nOptions: ${JSON.stringify(
+        options
+      )}\n${answerHint}\nStudent Selected: ${
+        studentAnswer || 'Not selected yet'
+      }\n\nProvide:\n1. Right Answer & Why It Is Correct (state the exact option letter and text, then explain step-by-step).\n2. Why the Other Options Are Incorrect.\n3. Exam Tip for WAEC, NECO, or JAMB.`;
     }
 
     const contents: any[] = [prompt];
@@ -109,14 +93,12 @@ Provide a clear, encouraging breakdown:
       });
     }
 
-    const response = await generateWithRetry(ai, contents);
+    const response = await generateWithFallback(ai, contents);
     return NextResponse.json({ explanation: response.text });
   } catch (error: any) {
-    const rawMsg = String(error?.message || '');
-    const friendlyMsg =
-      rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE') || rawMsg.includes('high demand')
-        ? 'Google AI is experiencing a momentary traffic spike. Please wait 5 seconds and click the button again.'
-        : rawMsg || 'Failed to generate AI tutor explanation.';
-    return NextResponse.json({ error: friendlyMsg }, { status: 500 });
+    return NextResponse.json(
+      { error: error?.message || 'Failed to generate AI tutor explanation.' },
+      { status: 500 }
+    );
   }
 }
