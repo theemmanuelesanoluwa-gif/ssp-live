@@ -2,29 +2,35 @@ import { NextResponse } from 'next/server';
 import { GoogleGenAI } from '@google/genai';
 
 async function generateWithFallback(ai: GoogleGenAI, contents: any[]) {
-  const models = ['gemini-3.8-flash', 'gemini-3.8-flash-lite', 'gemini-2.5-flash'];
-  let lastError: any = null;
+  const models = ['gemini-3.8-flash', 'gemini-3.8-flash-lite'];
+  let primaryError: any = null;
 
   for (const model of models) {
-    try {
-      return await ai.models.generateContent({ model, contents });
-    } catch (err: any) {
-      lastError = err;
-      const msg = String(err?.message || '');
-      const isRetryable =
-        msg.includes('503') ||
-        msg.includes('UNAVAILABLE') ||
-        msg.includes('high demand') ||
-        msg.includes('404') ||
-        msg.includes('NOT_FOUND') ||
-        msg.includes('429');
-      if (isRetryable) {
-        continue;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await ai.models.generateContent({ model, contents });
+      } catch (err: any) {
+        if (!primaryError) primaryError = err;
+        const msg = String(err?.message || '');
+        const isRetryable =
+          msg.includes('503') ||
+          msg.includes('UNAVAILABLE') ||
+          msg.includes('high demand') ||
+          msg.includes('429');
+        if (isRetryable) {
+          await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+          continue;
+        }
+        break;
       }
-      throw err;
     }
   }
-  throw lastError || new Error('All AI models are temporarily busy. Please try again in a moment.');
+
+  const rawMsg = String(primaryError?.message || '');
+  if (rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE') || rawMsg.includes('high demand')) {
+    throw new Error('Google AI is experiencing a momentary traffic spike. Please wait 5 seconds and click again.');
+  }
+  throw primaryError || new Error('AI Tutor could not reach Gemini.');
 }
 
 export async function POST(req: Request) {
