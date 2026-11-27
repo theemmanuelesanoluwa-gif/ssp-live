@@ -29,21 +29,35 @@ function cleanTutorText(raw: string): string {
     .trim();
 }
 
-function isOptionCorrect(optionFullText: string, optionIndex: number, correctAnswerRaw: string): boolean {
-  if (!correctAnswerRaw) return false;
-  const cleanCorrect = correctAnswerRaw.trim().toLowerCase();
-  const cleanOpt = optionFullText.trim().toLowerCase();
+function getRawAnswerKey(q: any): string {
+  return String(q?.correct_answer ?? q?.answer ?? q?.correct_option ?? '').trim();
+}
+
+function isOptionCorrect(optionFullText: string, optionIndex: number, q: any): boolean {
+  const rawKey = getRawAnswerKey(q);
+  if (!rawKey) return false;
+
+  const normalize = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[\.\)\:\-\,\;]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const cleanCorrect = normalize(rawKey);
+  const cleanOpt = normalize(optionFullText);
   const letter = ['a', 'b', 'c', 'd', 'e'][optionIndex] || '';
-  const optTextWithoutPrefix = cleanOpt.replace(/^[a-e][\.\)\:\-]\s*/i, '').trim();
-  const correctWithoutPrefix = cleanCorrect.replace(/^(option\s*)?[a-e][\.\)\:\-]\s*/i, '').trim();
+
+  const optBody = cleanOpt.replace(/^(option\s*)?[a-e]\s+/i, '').trim();
+  const correctBody = cleanCorrect.replace(/^(option\s*)?[a-e]\s+/i, '').trim();
 
   return (
     cleanCorrect === letter ||
     cleanCorrect === `option ${letter}` ||
-    cleanCorrect.startsWith(`${letter}.`) ||
-    cleanCorrect.startsWith(`${letter})`) ||
+    cleanCorrect.startsWith(`${letter} `) ||
     cleanCorrect === cleanOpt ||
-    (optTextWithoutPrefix.length > 0 && optTextWithoutPrefix === correctWithoutPrefix)
+    (optBody.length > 0 && optBody === correctBody) ||
+    (optBody.length > 0 && optBody === cleanCorrect)
   );
 }
 
@@ -119,7 +133,7 @@ export default function SSPStudentPortal() {
 
   async function handleRevealAndExplain(q: any) {
     setRevealedQuestions((prev) => ({ ...prev, [q.id]: true }));
-    if (aiExplanations[q.id]) return;
+    if (aiExplanations[q.id] && !aiExplanations[q.id].startsWith('Error:')) return;
 
     setLoadingAiId(q.id);
     const optionsList = getOptionsArray(q);
@@ -136,7 +150,7 @@ export default function SSPStudentPortal() {
         body: JSON.stringify({
           questionText: q.question_text,
           options: optionsList,
-          correctAnswer: q.correct_answer,
+          correctAnswer: getRawAnswerKey(q),
           studentAnswer: studentPickedText,
           topic: q.topic || 'General',
         }),
@@ -151,7 +165,7 @@ export default function SSPStudentPortal() {
     } catch {
       setAiExplanations((prev) => ({
         ...prev,
-        [q.id]: 'Network error contacting AI Tutor. Please check your connection and try again.',
+        [q.id]: 'Error: Network error contacting AI Tutor. Please click again to retry.',
       }));
     } finally {
       setLoadingAiId(null);
@@ -213,7 +227,7 @@ export default function SSPStudentPortal() {
       const correctCount = questions.filter((q) => {
         const opts = getOptionsArray(q);
         const idx = selectedOptionIdx[q.id];
-        return idx !== undefined && opts[idx] && isOptionCorrect(opts[idx], idx, q.correct_answer);
+        return idx !== undefined && opts[idx] && isOptionCorrect(opts[idx], idx, q);
       }).length;
 
       const res = await fetch('/api/ai/study-coach', {
@@ -242,7 +256,7 @@ export default function SSPStudentPortal() {
   const correctCount = questions.filter((q) => {
     const opts = getOptionsArray(q);
     const idx = selectedOptionIdx[q.id];
-    return idx !== undefined && opts[idx] && isOptionCorrect(opts[idx], idx, q.correct_answer);
+    return idx !== undefined && opts[idx] && isOptionCorrect(opts[idx], idx, q);
   }).length;
 
   return (
@@ -250,7 +264,6 @@ export default function SSPStudentPortal() {
       {/* Top Hero Navigation Bar with Custom Brand Logo */}
       <header className="bg-gradient-to-r from-indigo-900 via-indigo-800 to-blue-900 text-white shadow-lg">
         <div className="max-w-5xl mx-auto px-5 py-6 flex flex-col sm:flex-row sm:items-center gap-4">
-          {/* Logo Container */}
           <div className="w-16 h-16 md:w-20 md:h-20 rounded-2xl bg-white p-1.5 shadow-md flex items-center justify-center shrink-0 overflow-hidden">
             {!logoFailed ? (
               <img
@@ -345,9 +358,11 @@ export default function SSPStudentPortal() {
               const chosenIdx = selectedOptionIdx[q.id];
               const hasAttempted = chosenIdx !== undefined;
               const isRevealed = !!revealedQuestions[q.id];
+              const rawAnswerKey = getRawAnswerKey(q);
+              const hasMatchedRightOption = optionsList.some((opt, oIdx) => isOptionCorrect(opt, oIdx, q));
               const studentGotItRight =
                 hasAttempted && optionsList[chosenIdx]
-                  ? isOptionCorrect(optionsList[chosenIdx], chosenIdx, q.correct_answer)
+                  ? isOptionCorrect(optionsList[chosenIdx], chosenIdx, q)
                   : false;
 
               return (
@@ -374,9 +389,9 @@ export default function SSPStudentPortal() {
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {optionsList.map((opt: string, oIdx: number) => {
                       const isThisSelected = chosenIdx === oIdx;
-                      const isThisRightOption = isOptionCorrect(opt, oIdx, q.correct_answer);
+                      const isThisRightOption = isOptionCorrect(opt, oIdx, q);
                       const showAsCorrect = (hasAttempted || isRevealed) && isThisRightOption;
-                      const showAsWrong = isThisSelected && !isThisRightOption;
+                      const showAsWrong = isThisSelected && hasMatchedRightOption && !isThisRightOption;
 
                       let cardStyle =
                         'border-slate-200 bg-slate-50/60 hover:bg-indigo-50/50 hover:border-indigo-300 text-slate-800';
@@ -426,15 +441,21 @@ export default function SSPStudentPortal() {
                     >
                       {studentGotItRight ? (
                         <span>
-                          🎉 <strong>Spot on!</strong> You got it right ({q.correct_answer}). Click the button below to see the full breakdown and exam tip.
+                          🎉 <strong>Spot on!</strong> You got it right ({rawAnswerKey}). Click the button below to see the full breakdown and exam tip.
                         </span>
-                      ) : hasAttempted ? (
-                        <span>
-                          💡 <strong>Good try!</strong> The right answer is highlighted in green (<strong>{q.correct_answer}</strong>). Click <strong>Explain Why</strong> below to master the rule.
-                        </span>
+                      ) : hasMatchedRightOption ? (
+                        hasAttempted ? (
+                          <span>
+                            💡 <strong>Good try!</strong> The right answer is highlighted in green (<strong>{rawAnswerKey}</strong>). Click <strong>Explain Why</strong> below to master the rule.
+                          </span>
+                        ) : (
+                          <span>
+                            📖 <strong>Answer Revealed:</strong> The right answer is <strong>{rawAnswerKey}</strong>. Read the AI Tutor breakdown below to understand why.
+                          </span>
+                        )
                       ) : (
                         <span>
-                          📖 <strong>Answer Revealed:</strong> The right answer is <strong>{q.correct_answer}</strong>. Read the AI Tutor breakdown below to understand why.
+                          📖 <strong>Let&apos;s break this down:</strong> Click <strong>Explain Why</strong> below to have the AI Tutor solve and explain the right option step-by-step.
                         </span>
                       )}
                     </div>
@@ -517,7 +538,6 @@ export default function SSPStudentPortal() {
               </p>
             </div>
 
-            {/* Response Mode Dropdown (Detailed vs Summary) */}
             <div className="w-full md:w-72 shrink-0">
               <label className="block text-xs font-bold uppercase tracking-wider text-indigo-700 mb-1.5">
                 Answer Format
